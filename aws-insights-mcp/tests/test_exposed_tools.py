@@ -70,3 +70,16 @@ async def test_the_role_is_an_optional_parameter_of_the_same_tools():
         assert has_role == ('account_id' in tool.parameters['properties']), name
         if has_role:
             assert 'role_name' not in (tool.parameters.get('required') or []), name
+
+
+def test_exactly_the_expected_tools_are_offered(built_in_tools):
+    """A tool that stops registering (for example after the code was moved) is noticed."""
+    assert built_in_tools == EXPECTED_TOOLS
+
+
+def test_recommendation_templates_are_found():
+    from aws_insights_mcp.tools.billing import get_template_for_recommendation
+
+    template = get_template_for_recommendation({'actionType': 'Stop'}, {})
+
+    assert template and 'cost optimization' in template.lower() or (template and 'FinOps' in template)

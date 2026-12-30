@@ -4,7 +4,7 @@ import time
 from typing import Optional
 
 from aws_insights_mcp.sign_in.client import AuthorizationPending
-from aws_insights_mcp.sign_in.errors import SSOAuthRequired
+from aws_insights_mcp.sign_in.errors import SSOAuthRequired, SSOClientRejected
 from aws_insights_mcp.sign_in.store import (
     Account,
     OIDCClient,
@@ -29,6 +29,10 @@ class FakeSSOClient:
         self.registrations = 0
         self.refresh_rejected = False
         self.role_denied: set[tuple[str, str]] = set()
+        # Set by a test: IAM Identity Center rejects this access token / the registered client.
+        self.reject_token: Optional[str] = None
+        self.reject_client = False
+        self.tokens_issued = 0
         self.fail_with: Optional[Exception] = None
 
     def register_client(self) -> OIDCClient:
@@ -59,6 +63,8 @@ class FakeSSOClient:
 
     def create_token_refresh(self, client: OIDCClient, refresh_token: str) -> SSOToken:
         self.calls.append('create_token_refresh')
+        if self.reject_client:
+            raise SSOClientRejected('IAM Identity Center rejected the client (InvalidClientException).')
         if self.refresh_rejected or refresh_token != 'refresh-1':
             raise SSOAuthRequired('IAM Identity Center rejected the request (InvalidGrantException).')
         return SSOToken('access-2', 'refresh-2', int(self.clock()) + 28800)
@@ -66,6 +72,8 @@ class FakeSSOClient:
     def list_accounts(self, access_token: str) -> list[Account]:
         self.calls.append('list_accounts')
         self._maybe_fail()
+        if self.reject_token is not None and access_token == self.reject_token:
+            raise SSOAuthRequired('IAM Identity Center rejected the request (UnauthorizedException).')
         return [Account(a, n) for a, (n, _) in self.accounts.items()]
 
     def list_account_roles(self, access_token: str, account_id: str) -> list[str]:
@@ -83,6 +91,7 @@ class FakeSSOClient:
         )
 
     def _token(self) -> SSOToken:
+        self.tokens_issued += 1
         return SSOToken('access-1', 'refresh-1', int(self.clock()) + 28800)
 
     def _maybe_fail(self) -> None:

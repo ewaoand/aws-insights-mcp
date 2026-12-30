@@ -38,7 +38,8 @@
 #   --yes                     skip the confirmation prompt
 #   --role-only               only create / check the execution role and the token table
 #   --role-arn ARN            use an existing execution role; never created, never modified
-#   --refresh-role-policies   re-apply the inline policy to an existing role
+#   --refresh-role-policies   re-apply the inline policy to an existing role (it is also
+#                             applied by itself when it lacks access to a resource of this deployment)
 #   --zip PATH                upload this ZIP instead of building one
 #   --bucket NAME             S3 bucket for the ZIP (default per env)
 #   --gateway-target          also create the gateway target of the runtime (outbound OBO)

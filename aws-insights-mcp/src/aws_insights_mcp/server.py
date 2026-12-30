@@ -144,6 +144,7 @@ def build_sso(transport: str) -> tuple:
         trust_runtime_jwt=os.getenv('MCP_TRUST_RUNTIME_JWT', '').strip().lower() == 'true',
         jwks_url=os.getenv('MCP_JWT_JWKS_URL'),
         audience=os.getenv('MCP_JWT_AUDIENCE'),
+        issuer=os.getenv('MCP_JWT_ISSUER'),
     )
     if config is None:
         return None, False

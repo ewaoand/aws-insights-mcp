@@ -15,6 +15,13 @@ class SSOAuthRequired(SSOError):
         self.login_url = login_url
 
 
+class SSOClientRejected(SSOAuthRequired):
+    """IAM Identity Center no longer accepts the registered OIDC client.
+
+    The client has to be registered again before the user can sign in.
+    """
+
+
 class SSOAccountSelectionRequired(SSOError):
     """The user can use more than one account and role, and has not chosen one."""
 

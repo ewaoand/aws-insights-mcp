@@ -47,10 +47,34 @@ agentcore_require() {
 # The JWT authorizer of the runtime: tokens of the given Entra application, and
 # only when the request comes through the given gateway.
 agentcore_authorizer_json() {
-  jq -cn --arg discovery "$(agentcore_setting AGENTCORE_ENTRA_DISCOVERY_URL)" --arg app "$1" --arg gateway "$2" \
+  jq -cn --arg discovery "$discovery_url" --arg app "$1" --arg gateway "$2" \
     '{customJWTAuthorizer:{discoveryUrl:$discovery,
       allowedAudience:["api://\($app)",$app],
       allowedWorkloadConfiguration:{hostingEnvironments:[{arn:$gateway}]}}}'
+}
+
+# Write the role's inline policy only when needed: when it is missing, when it does
+# not give access to a resource this deployment uses (a new KMS key, a renamed table),
+# or when the caller asked for it with --refresh-role-policies. An existing policy
+# that already fits is left as it is.
+agentcore_ensure_role_policy() {
+  local role_name="$1" policy_json="$2" refresh="$3" current
+  current="$(aws iam get-role-policy --role-name "$role_name" \
+    --policy-name "$AGENTCORE_ROLE_POLICY_NAME" --query PolicyDocument --output json 2>/dev/null)" || current=""
+  local needed="" resource
+  for resource in $(printf '%s' "$policy_json" | jq -r '.Statement[].Resource | if type == "array" then .[] else . end'); do
+    case "$current" in *"$resource"*) ;; *) needed="$needed $resource" ;; esac
+  done
+  if [ "$refresh" = 1 ]; then
+    echo "==> Role ${role_name} exists; re-applying its inline policy"
+  elif [ -z "$needed" ]; then
+    echo "==> Role ${role_name} exists; its inline policy already fits, leaving it as it is"
+    return
+  else
+    echo "==> Role ${role_name} exists; updating its inline policy, which lacked access to:$needed"
+  fi
+  aws iam put-role-policy --role-name "$role_name" \
+    --policy-name "$AGENTCORE_ROLE_POLICY_NAME" --policy-document "$policy_json"
 }
 
 # The credential provider ARN of an OBO provider in this account.
@@ -104,8 +128,8 @@ agentcore_role_exists() { aws iam get-role --role-name "$1" >/dev/null 2>&1; }
 # The inline policy of the execution role: CloudWatch logs and the token store table.
 agentcore_role_policy_json() {
   jq -cn \
-    --arg logs "arn:aws-cn:logs:${AGENTCORE_REGION}:$1:log-group:/aws/bedrock-agentcore/*" \
-    --arg table "arn:aws-cn:dynamodb:${AGENTCORE_REGION}:$1:table/$2" \
+    --arg logs "arn:${AGENTCORE_PARTITION}:logs:${AGENTCORE_REGION}:$1:log-group:/aws/bedrock-agentcore/*" \
+    --arg table "arn:${AGENTCORE_PARTITION}:dynamodb:${AGENTCORE_REGION}:$1:table/$2" \
     --arg key "$3" \
     '{Version:"2012-10-17",Statement:[
        {Effect:"Allow",Action:["logs:CreateLogGroup","logs:CreateLogStream","logs:PutLogEvents"],Resource:$logs},
@@ -122,7 +146,7 @@ agentcore_ensure_key() {
   if [ -z "$key_id" ]; then
     echo "==> Creating KMS key ${alias_name}" >&2
     local policy
-    policy="$(jq -cn --arg root "arn:aws-cn:iam::${account}:root" \
+    policy="$(jq -cn --arg root "arn:${AGENTCORE_PARTITION}:iam::${account}:root" \
       '{Version:"2012-10-17",Statement:[{Sid:"Account administration and use through IAM policies",
         Effect:"Allow",Principal:{AWS:$root},Action:"kms:*",Resource:"*"}]}')"
     key_id="$(aws kms create-key --description "Encrypts the IAM Identity Center sign-ins of aws-insights-mcp" \
@@ -131,7 +155,7 @@ agentcore_ensure_key() {
   else
     echo "==> KMS key ${alias_name} exists" >&2
   fi
-  echo "arn:aws-cn:kms:${AGENTCORE_REGION}:${account}:key/${key_id}"
+  echo "arn:${AGENTCORE_PARTITION}:kms:${AGENTCORE_REGION}:${account}:key/${key_id}"
 }
 
 # Create the token store table when it does not exist, with a time-to-live on expires_at.
@@ -220,11 +244,14 @@ agentcore_deploy_insights() {
   # One token table per environment.
   table="${table_prefix}-${env_name}"
 
+  discovery_url="$(agentcore_require AGENTCORE_ENTRA_DISCOVERY_URL \
+    "the discovery document of the identity provider that signs the user tokens")"
+
   # ---- inbound authentication and outbound OBO ------------------------------------------
   # The runtime is reached through the gateway. The gateway obtains, on behalf of
   # the user, a token for this MCP's Entra application and sends it in the
   # Authorization header; the runtime's JWT authorizer verifies that token.
-  local gateway_arn="arn:aws-cn:bedrock-agentcore:${AGENTCORE_REGION}:${account}:gateway/${gateway_id}"
+  local gateway_arn="arn:${AGENTCORE_PARTITION}:bedrock-agentcore:${AGENTCORE_REGION}:${account}:gateway/${gateway_id}"
   local obo_scope="api://${app_id}/access_as_user"
   if [ "$no_authorizer" = 1 ] && { [ -n "$authorizer_json" ] || [ "$gateway_target" = 1 ]; }; then
     agentcore_die "--no-authorizer cannot be combined with --authorizer-json or --gateway-target"
@@ -236,7 +263,7 @@ agentcore_deploy_insights() {
   if [ -n "$role_arn" ]; then
     role_name="${role_arn##*/}"
   else
-    role_arn="arn:aws-cn:iam::${account}:role/${role_name}"
+    role_arn="arn:${AGENTCORE_PARTITION}:iam::${account}:role/${role_name}"
   fi
   : "${bucket:=agentcore-code-${account}-${AGENTCORE_REGION}}"
 
@@ -255,7 +282,7 @@ agentcore_deploy_insights() {
 
   # The KMS key is created by the real run, after the plan is printed; until then
   # its ARN is a placeholder in the plan and in the dry run.
-  kms_key_arn="${AGENTCORE_KMS_KEY_ARN:-arn:aws-cn:kms:${AGENTCORE_REGION}:${account}:key/<created-by-this-script>}"
+  kms_key_arn="${AGENTCORE_KMS_KEY_ARN:-arn:${AGENTCORE_PARTITION}:kms:${AGENTCORE_REGION}:${account}:key/<created-by-this-script>}"
   local env_json
   env_json="$(jq -cn \
     --arg start_url "$start_url" --arg sso_region "$sso_region" \
@@ -342,16 +369,14 @@ agentcore_deploy_insights() {
     case "$answer" in y|Y|yes) ;; *) agentcore_die "aborted" ;; esac
   fi
 
-  # ---- execution role and token store ------------------------------------------------
+  # ---- KMS key, execution role and token store ------------------------------------------
+  # The key must exist before the role policy can name it.
+  kms_key_arn="$(agentcore_ensure_key "$account")"
+  AGENTCORE_KMS_KEY_ARN="$kms_key_arn"
+  role_policy_json="$(agentcore_role_policy_json "$account" "$table" "$kms_key_arn")"
   if [ "$manage_role" = 1 ]; then
     if agentcore_role_exists "$role_name"; then
-      if [ "$refresh_policies" = 1 ]; then
-        echo "==> Role ${role_name} exists; re-applying its inline policy"
-        aws iam put-role-policy --role-name "$role_name" \
-          --policy-name "$AGENTCORE_ROLE_POLICY_NAME" --policy-document "$role_policy_json"
-      else
-        echo "==> Role ${role_name} exists, leaving it as is (use --refresh-role-policies to re-apply the inline policy)"
-      fi
+      agentcore_ensure_role_policy "$role_name" "$role_policy_json" "$refresh_policies"
     else
       echo "==> Creating role ${role_name}"
       aws iam create-role --role-name "$role_name" \
@@ -368,14 +393,6 @@ agentcore_deploy_insights() {
       || agentcore_die "role ${role_name} was not found (or cannot be read) in account ${account}"
     echo "==> Role ${role_name}: existing role, used as is"
   fi
-  # The key must exist before the role policy can name it.
-  kms_key_arn="$(agentcore_ensure_key "$account")"
-  if [ "$manage_role" = 1 ]; then
-    echo "==> Granting the execution role use of the KMS key"
-    aws iam put-role-policy --role-name "$role_name" \
-      --policy-name "$AGENTCORE_ROLE_POLICY_NAME" --policy-document "$(agentcore_role_policy_json "$account" "$table" "$kms_key_arn")"
-  fi
-  AGENTCORE_KMS_KEY_ARN="$kms_key_arn"
   env_json="$(jq -c --arg key_arn "$kms_key_arn" '.SSO_TOKEN_KMS_KEY_ID=$key_arn' <<<"$env_json")"
   agentcore_ensure_table "$table"
 
@@ -453,6 +470,7 @@ agentcore_deploy_insights() {
       --protocol-configuration "$AGENTCORE_PROTOCOL_JSON" \
       --environment-variables "$env_json" \
       ${authorizer_args[@]+"${authorizer_args[@]}"} \
+      --metadata-configuration "$AGENTCORE_METADATA_JSON" \
       --lifecycle-configuration "$AGENTCORE_LIFECYCLE_JSON" \
       --description "$description" --query agentRuntimeId --output text)" \
       || agentcore_die "create-agent-runtime failed"
@@ -472,9 +490,10 @@ agentcore_deploy_insights() {
 EOF
   if [ -z "$authorizer_json" ]; then
     cat <<'EOF'
-    NOTE: the runtime has no JWT authorizer, so no user identity reaches the
-          server and the aws_sso_* tools refuse to run. Deploy again without
-          --no-authorizer to enable the sign-in.
+    NOTE: this deployment was run without a JWT authorizer setting. The server does
+          not trust bearer tokens, so it gets no user identity and the aws_sso_* tools
+          refuse to run. A JWT authorizer that an earlier deployment configured on the
+          runtime is left in place. Deploy again without --no-authorizer to enable the sign-in.
 EOF
     return
   fi

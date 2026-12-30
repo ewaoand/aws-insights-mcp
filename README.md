@@ -125,7 +125,7 @@ cd aws-insights-mcp
 | 方式 | 配置 | 适用情况 |
 |---|---|---|
 | 由前置的可信平台验证，服务直接信任传来的令牌 | `MCP_TRUST_RUNTIME_JWT=true` | 服务部署在 AgentCore Runtime 上，前面有 AgentCore Gateway 验证令牌 |
-| 由本服务验证 | 设置 `MCP_JWT_JWKS_URL`（签名密钥的地址）和 `MCP_JWT_AUDIENCE`（令牌的受众） | 服务自己对接身份提供方 |
+| 由本服务验证 | 设置 `MCP_JWT_JWKS_URL`（签名密钥的地址）和 `MCP_JWT_AUDIENCE`（令牌的受众）；建议同时设置 `MCP_JWT_ISSUER`（签发方），只接受该签发方签发的令牌 | 服务自己对接身份提供方 |
 
 两种方式都没有配置时，登录类工具会拒绝执行。
 
@@ -261,7 +261,7 @@ python scripts/build_readonly_operations.py
 | `MCP_TRANSPORT` | 运行方式：`streamable-http`（默认）或 `stdio` |
 | `MCP_HOST`、`MCP_PORT` | HTTP 监听的地址和端口，默认 `0.0.0.0:8000` |
 | `MCP_TRUST_RUNTIME_JWT` | 信任前置平台已验证的用户令牌，见“服务需要知道用户是谁”一节 |
-| `MCP_JWT_JWKS_URL`、`MCP_JWT_AUDIENCE` | 见“服务需要知道用户是谁”一节 |
+| `MCP_JWT_JWKS_URL`、`MCP_JWT_AUDIENCE`、`MCP_JWT_ISSUER` | 见“服务需要知道用户是谁”一节 |
 | `READONLY_API_DENIED` | 额外拒绝的操作，格式为 `服务.操作`，多个用逗号分隔 |
 | `LOG_LEVEL` | 日志级别，默认 `INFO` |
 

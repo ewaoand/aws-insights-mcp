@@ -6,7 +6,10 @@ AgentCore runtime's JWT authorizer or here with a JWKS.
 """
 
 import base64
+import json
 import logging
+import threading
+import time
 from dataclasses import dataclass
 from typing import Any, Mapping, Optional
 
@@ -36,9 +39,17 @@ class _IdentitySettings:
     trust_runtime_jwt: bool = False
     jwks_url: Optional[str] = None
     audience: Optional[str] = None
-
+    issuer: Optional[str] = None
 
 _settings = _IdentitySettings()
+
+# The signing algorithms this server accepts; anything else is refused whatever the
+# token says about itself.
+SUPPORTED_ALGORITHMS = ('RS256', 'RS384', 'RS512', 'ES256', 'ES384', 'ES512', 'PS256', 'PS384', 'PS512')
+# The signing keys are fetched from the identity provider at most this often.
+JWKS_CACHE_SECONDS = 600
+_jwks_cache: tuple[float, str] = (0.0, '')  # fetched at, the key set as text
+_jwks_lock = threading.Lock()
 
 
 def configure_identity(
@@ -46,13 +57,18 @@ def configure_identity(
     trust_runtime_jwt: bool = False,
     jwks_url: Optional[str] = None,
     audience: Optional[str] = None,
+    issuer: Optional[str] = None,
 ) -> None:
-    """Set how bearer tokens are verified. Called once at startup."""
+    """Set how bearer tokens are verified. Called once at startup.
+
+    ``issuer`` is checked when given: tokens signed by another identity provider are then refused.
+    """
     global _settings
     _settings = _IdentitySettings(
         trust_runtime_jwt=trust_runtime_jwt,
         jwks_url=(jwks_url or '').strip() or None,
         audience=(audience or '').strip() or None,
+        issuer=(issuer or '').strip() or None,
     )
 
 
@@ -63,9 +79,16 @@ def int_to_base64url(value: int) -> str:
 
 
 def _fetch_jwks(url: str) -> dict[str, Any]:
-    response = httpx.get(url, timeout=10.0)
-    response.raise_for_status()
-    return response.json()
+    """The identity provider's signing keys, fetched again at most every 10 minutes."""
+    with _jwks_lock:
+        fetched_at, text = _jwks_cache
+        if text and fetched_at > time.monotonic():
+            return json.loads(text)
+        response = httpx.get(url, timeout=10.0)
+        response.raise_for_status()
+        keys = response.json()
+        globals()['_jwks_cache'] = (time.monotonic() + JWKS_CACHE_SECONDS, response.text)
+        return keys
 
 
 def _verified_claims(token: str) -> dict[str, Any]:
@@ -87,8 +110,9 @@ def _verified_claims(token: str) -> dict[str, Any]:
                 return jwt.decode(
                     token,
                     key,
-                    algorithms=[header.get('alg')],
+                    algorithms=list(SUPPORTED_ALGORITHMS),
                     audience=_settings.audience,
+                    issuer=_settings.issuer,
                 )
             except InvalidTokenError as e:
                 errors.append(str(e))

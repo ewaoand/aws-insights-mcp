@@ -26,6 +26,7 @@ import re
 import uuid
 from datetime import datetime
 from enum import Enum
+from pathlib import Path
 from typing import Any, Dict, List, Optional, TypedDict
 from urllib.parse import urlparse
 
@@ -80,8 +81,11 @@ from aws_insights_mcp.billing.cost_explorer_operations import (
     get_tags,
     get_usage_forecast,
 )
+from aws_insights_mcp.billing.logging_utils import get_logger
 from aws_insights_mcp.billing.sql_utils import execute_session_sql
 from aws_insights_mcp.parameters import tool_with_call_parameters
+
+logger = get_logger(__name__)
 
 billing_server = FastMCP(
     name="billing-and-cost-management",
@@ -1081,18 +1085,19 @@ def get_template_for_recommendation(
 
     # Load template content
     try:
-        # Update path to use our project structure
-        current_dir = os.path.dirname(os.path.abspath(__file__))
-        template_path = os.path.join(
-            current_dir, '..', 'templates', 'recommendation_templates', template_file
+        # The templates ship with the billing code that these recommendations come from.
+        template_path = (
+            Path(__file__).resolve().parent.parent
+            / 'billing'
+            / 'templates'
+            / 'recommendation_templates'
+            / template_file
         )
-
-        if os.path.exists(template_path):
-            with open(template_path, 'r') as f:
-                return f.read()
-    except Exception:
-        # Template loading is optional, so we'll silently continue if not found
-        pass
+        if template_path.exists():
+            return template_path.read_text(encoding='utf-8')
+        logger.warning(f'Recommendation template not found: {template_path}')
+    except Exception as e:  # the template is optional: the recommendation is returned without it
+        logger.warning(f'Could not read the recommendation template {template_file}: {e}')
 
     return None
 

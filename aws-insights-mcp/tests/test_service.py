@@ -1,5 +1,7 @@
 """Tests for the SSO service: sign-in, refresh and credentials per account."""
 
+import time
+
 import pytest
 from botocore.exceptions import ClientError
 
@@ -180,6 +182,11 @@ def test_role_that_is_no_longer_usable_is_refused_and_fetched_again_next_time(se
         sso.resolve_credentials(IDENTITY, '111111111111')[0]
 
     client.role_denied.clear()
+    # IAM Identity Center rejected the request, so the stored sign-in was forgotten:
+    # the user has to sign in again.
+    with pytest.raises(SSOAuthRequired):
+        sso.resolve_token(IDENTITY)
+    sign_in(sso, client)
     assert sso.resolve_credentials(IDENTITY, '111111111111')[0].access_key_id == 'AKIA-1111-ReadOnly'
 
 
@@ -413,3 +420,84 @@ def test_sign_in_survives_being_saved_and_read_back_from_dynamodb(tmp_path):
     assert status['authenticated'] is True
     assert sso.status(identity)['authenticated'] is True  # still signed in afterwards
     assert sso.resolve_credentials(identity, '111111111111')[0].access_key_id == 'AKIA-1111-ReadOnly'
+
+
+# ── requests of the same user take turns ─────────────────────────────────────
+
+
+def test_requests_of_one_user_are_processed_one_after_the_other(service):
+    """Two refreshes of the same token at once: IAM Identity Center is asked once."""
+    import threading
+
+    sso, client, clock, store = service
+    sign_in(sso, client)
+    clock.now += 28800  # the access token has to be renewed
+    started = []
+    real_refresh = client.create_token_refresh
+
+    def slow_refresh(oidc_client, refresh_token):
+        started.append(threading.current_thread().name)
+        time.sleep(0.05)
+        return real_refresh(oidc_client, refresh_token)
+
+    client.create_token_refresh = slow_refresh
+    results = []
+
+    def worker():
+        try:
+            results.append(sso.resolve_token(IDENTITY).access_token)
+        except Exception as e:  # pragma: no cover - reported through the assertion below
+            results.append(e)
+
+    threads = [threading.Thread(target=worker) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert results == ['access-2'] * 4, results
+    assert len(started) == 1  # the three other requests waited and used the renewed token
+    assert store.get(USER_ID).token.access_token == 'access-2'
+
+
+def test_a_sign_in_rejected_by_iam_identity_center_is_forgotten(service):
+    """A token that IAM Identity Center no longer accepts does not block a new sign-in."""
+    sso, client, _, store = service
+    sign_in(sso, client)
+    old_token = store.get(USER_ID).token
+    client.authorized = False  # the user has to confirm a new device-code login
+    sso.start_login(IDENTITY)
+    client.authorized = True
+    client.reject_token = old_token.access_token  # IAM Identity Center rejects the old token
+
+    with pytest.raises(SSOAuthRequired):
+        sso.list_accounts(IDENTITY)
+    assert store.get(USER_ID).token is None  # the rejected token is gone
+
+    # The next call completes the new sign-in instead of using the rejected token.
+    client.reject_token = 'no-longer-issued'
+    client.tokens_issued = 0
+    listed = sso.list_accounts(IDENTITY)
+    assert [a.account_id for a, _ in listed] == ['111111111111', '222222222222']
+    assert client.tokens_issued == 1  # the pending device-code login was completed
+    assert store.get(USER_ID).pending is None
+
+
+def test_a_rejected_sign_in_client_is_replaced_at_the_next_login(service):
+    """When IAM Identity Center no longer accepts the registered client, a new one is registered."""
+    sso, client, clock, store = service
+    sign_in(sso, client)
+    clock.now += 28800  # the access token has to be renewed, which needs the client
+    client.reject_client = True  # the registered client is no longer accepted
+
+    with pytest.raises(SSOAuthRequired, match='sign-in client'):
+        sso.resolve_token(IDENTITY)
+    assert store.get(USER_ID).token is None and store.get(USER_ID).client is None
+
+    client.reject_client = False
+    client.registrations = 0
+    client.authorized = False
+    sso.start_login(IDENTITY)
+    assert client.registrations == 1  # a new client was registered for the new login
+    client.authorized = True
+    assert sso.resolve_token(IDENTITY).access_token == 'access-1'

@@ -13,6 +13,7 @@ from .client import AuthorizationExpired, AuthorizationPending, SSOClient
 from .config import SSOConfig
 from .errors import (
     SSOAuthRequired,
+    SSOClientRejected,
     SSOError,
     SSOInvalidAccount,
     SSOServiceUnavailable,
@@ -62,6 +63,9 @@ ROLE_LOOKUP_WORKERS = 8
 ELIGIBLE_ACCOUNTS_CACHE_SECONDS = 600
 
 NOT_SIGNED_IN = 'Not signed in to IAM Identity Center. Call aws_sso_login and open the link it returns.'
+CLIENT_REJECTED = SSOAuthRequired(
+    'IAM Identity Center no longer accepts the sign-in client. Call aws_sso_login to sign in again.'
+)
 
 
 @dataclass(frozen=True)
@@ -100,6 +104,16 @@ class SSOService:
         # (among the allowed ones) the user has there, in the order they are allowed.
         self._eligible: dict[str, tuple[int, dict[str, tuple[Account, tuple[str, ...]]]]] = {}
         self._lock = threading.Lock()
+        # The sign-in state of a user is read, changed and written back by each
+        # request that needs it. Requests of the same user take turns, so that two
+        # of them do not overwrite each other's write (for example two refreshes of
+        # the same token). One user's requests never wait behind another user's.
+        self._user_locks: dict[str, threading.RLock] = {}
+
+    def _lock_for(self, user_id: str) -> threading.RLock:
+        """The lock that serializes the sign-in state changes of one user."""
+        with self._lock:
+            return self._user_locks.setdefault(user_id, threading.RLock())
 
     @property
     def allows_all_roles(self) -> bool:
@@ -117,6 +131,13 @@ class SSOService:
 
     def start_login(self, identity: UserIdentity) -> LoginInfo:
         """Start a device authorization for the user.
+        Waits while another request of the same user changes the sign-in state.
+        """
+        with self._lock_for(identity.user_id):
+            return self._start_login(identity)
+
+    def _start_login(self, identity: UserIdentity) -> LoginInfo:
+        """Start a device authorization for the user.
 
         The call does not wait for the user: the authorization is stored, and the
         next call that needs a token finishes it.
@@ -127,6 +148,10 @@ class SSOService:
             client = self.client.register_client()
         try:
             pending = self.client.start_device_authorization(client, self.config.start_url)
+        except SSOClientRejected:
+            # The registered client is no longer accepted: register a new one.
+            client = self.client.register_client()
+            pending = self.client.start_device_authorization(client, self.config.start_url)
         except SSOError:
             raise
         except Exception as e:  # unexpected: still readable to the caller
@@ -135,6 +160,13 @@ class SSOService:
         return LoginInfo(pending.verification_uri_complete, pending.user_code, pending.expires_at)
 
     def resolve_token(self, identity: UserIdentity) -> SSOToken:
+        """Return a valid access token, or raise SSOAuthRequired.
+        Waits while another request of the same user changes the sign-in state.
+        """
+        with self._lock_for(identity.user_id):
+            return self._resolve_token(identity)
+
+    def _resolve_token(self, identity: UserIdentity) -> SSOToken:
         """Return a valid access token, or raise SSOAuthRequired.
 
         Finishes a pending device authorization when the user has signed in, and
@@ -180,6 +212,11 @@ class SSOService:
             record = replace(record, pending=None)
             self._save(record)
             return record, None
+        except SSOClientRejected:
+            # The registered client is no longer accepted; it is forgotten so that
+            # the next aws_sso_login registers a new one.
+            self._save(replace(record, client=None, pending=None))
+            raise CLIENT_REJECTED from None
         except SSOAuthRequired:
             # The device code is no longer usable; the user has to start over.
             self._save(replace(record, pending=None))
@@ -194,6 +231,11 @@ class SSOService:
         assert record.client is not None
         try:
             refreshed = self.client.create_token_refresh(record.client, token.refresh_token)
+        except SSOClientRejected:
+            # The registered client is no longer accepted; it is forgotten so that
+            # the next aws_sso_login registers a new one.
+            self._save(replace(record, client=None, token=None))
+            raise CLIENT_REJECTED from None
         except SSOAuthRequired:
             self._save(replace(record, token=None))
             raise SSOAuthRequired(
@@ -232,14 +274,24 @@ class SSOService:
         cached = self._eligible.get(identity.user_id)
         if cached and cached[0] > self._now():
             return cached[1]
-        accounts = self.client.list_accounts(token.access_token)
         usable: dict[str, tuple[Account, tuple[str, ...]]] = {}
-        with ThreadPoolExecutor(max_workers=ROLE_LOOKUP_WORKERS) as pool:
-            futures = [pool.submit(self.client.list_account_roles, token.access_token, a.account_id) for a in accounts]
-            for account, future in zip(accounts, futures):
-                roles = self._roles_allowed_in(list(future.result()))
-                if roles:
-                    usable[account.account_id] = (account, roles)
+        try:
+            accounts = self.client.list_accounts(token.access_token)
+            with ThreadPoolExecutor(max_workers=ROLE_LOOKUP_WORKERS) as pool:
+                futures = [
+                    pool.submit(self.client.list_account_roles, token.access_token, a.account_id)
+                    for a in accounts
+                ]
+                for account, future in zip(accounts, futures):
+                    roles = self._roles_allowed_in(list(future.result()))
+                    if roles:
+                        usable[account.account_id] = (account, roles)
+        except SSOAuthRequired:
+            # The token was not accepted, although it has not expired by our clock
+            # (the session was ended or revoked): forget it, so that the next call
+            # completes a pending login or asks the user to sign in again.
+            self._invalidate(identity, token)
+            raise
         with self._lock:
             self._eligible[identity.user_id] = (self._now() + ELIGIBLE_ACCOUNTS_CACHE_SECONDS, usable)
         return usable
@@ -258,12 +310,21 @@ class SSOService:
         self, identity: UserIdentity, account_id: str, role_name: Optional[str] = None
     ) -> tuple[RoleCredentials, str]:
         """Temporary AWS credentials of an allowed role in ``account_id``.
+        Waits while another request of the same user changes the sign-in state.
+        """
+        with self._lock_for(identity.user_id):
+            return self._resolve_credentials(identity, account_id, role_name)
+
+    def _resolve_credentials(
+        self, identity: UserIdentity, account_id: str, role_name: Optional[str] = None
+    ) -> tuple[RoleCredentials, str]:
+        """Temporary AWS credentials of an allowed role in ``account_id``.
 
         The account is given with every call; nothing about it is stored. With
         ``role_name`` that role is used, otherwise the first allowed role the user
         has in the account. Returns the credentials and the role they belong to.
         """
-        token = self.resolve_token(identity)
+        token = self._resolve_token(identity)
         account_id = (account_id or '').strip()
         entry = self._usable_accounts(identity, token).get(account_id)
         if entry is None:
@@ -285,7 +346,14 @@ class SSOService:
                 return cached[0], role
         try:
             credentials = self.client.get_role_credentials(token.access_token, account_id, role)
-        except (SSOInvalidAccount, SSOAuthRequired):
+        except SSOAuthRequired:
+            # The token was not accepted, although it has not expired by our clock:
+            # forget it, so that the next call signs in again.
+            with self._lock:
+                self._role_credentials.pop(key, None)
+            self._invalidate(identity, token)
+            raise
+        except SSOInvalidAccount:
             # The role is no longer usable in this account.
             with self._lock:
                 self._role_credentials.pop(key, None)
@@ -298,6 +366,11 @@ class SSOService:
     # ── status and sign-out ────────────────────────────────────────────────────
 
     def status(self, identity: UserIdentity) -> dict:
+        """A plain description of where the user's sign-in stands."""
+        with self._lock_for(identity.user_id):
+            return self._status(identity)
+
+    def _status(self, identity: UserIdentity) -> dict:
         """A plain description of where the user's sign-in stands."""
         now = self._now()
         status: dict = {
@@ -324,6 +397,12 @@ class SSOService:
 
     def logout(self, identity: UserIdentity) -> None:
         """Forget the user's tokens and account choice on this server."""
+        with self._lock_for(identity.user_id):
+            self.store.delete(identity.user_id)
+            with self._lock:
+                for key in [k for k in self._role_credentials if k[0] == identity.user_id]:
+                    del self._role_credentials[key]
+                self._eligible.pop(identity.user_id, None)
         self.store.delete(identity.user_id)
         with self._lock:
             for key in [k for k in self._role_credentials if k[0] == identity.user_id]:
@@ -352,6 +431,16 @@ class SSOService:
                 self._forget(identity)
                 return UserRecord(user_id=identity.user_id, display_name=identity.display_name)
         return replace(record, display_name=identity.display_name or record.display_name)
+
+    def _invalidate(self, identity: UserIdentity, token: SSOToken) -> None:
+        """Forget a token that IAM Identity Center no longer accepts."""
+        record = self._load(identity)
+        if record.token == token:
+            self._save(replace(record, token=None))
+        with self._lock:
+            self._eligible.pop(identity.user_id, None)
+            for key in [k for k in self._role_credentials if k[0] == identity.user_id]:
+                del self._role_credentials[key]
 
     def _forget(self, identity: UserIdentity) -> None:
         try:

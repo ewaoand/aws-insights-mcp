@@ -66,13 +66,14 @@ bash Deploy/deploy-insights.sh --env <环境名> --gateway-target
 
 ## 脚本做了什么
 
-1. 创建执行角色 `MCP-AwsInsights_agentcore_execution`（已存在则不改动；`--refresh-role-policies` 重新应用内联策略）。
-   内联策略只允许写 AgentCore 的 CloudWatch 日志和读写令牌表。调用 IAM Identity Center 本身不需要 AWS 权限。
-2. 创建 KMS 密钥 `alias/aws-insights-mcp-sso-tokens`（不存在时）。令牌在写入数据库之前用这个密钥加密；密钥策略允许本账号通过 IAM 策略授权使用，执行角色的内联策略只包含解密、生成数据密钥和查看密钥这三项权限。密钥按月收费，金额以中国区定价为准。
-3. 创建令牌表 `aws-insights-mcp-sso-tokens-<env>`（按需计费，主键 `user_id`，`expires_at` 为 TTL，过期的用户记录自动清除）。
-4. 上传 ZIP 到 `s3://agentcore-code-<账号>-cn-northwest-1/aws-insights-mcp/`。
-5. 创建 Runtime `aws_insights_mcp`（不存在时），或更新它（已存在时），然后等待状态变为 `READY`。
-6. 加了 `--gateway-target` 时，在网关上创建 target `mcp-aws-insights`：类型为 AgentCore Runtime，
+1. 创建 KMS 密钥 `alias/aws-insights-mcp-sso-tokens`（不存在时）和执行角色 `MCP-AwsInsights_agentcore_execution`。
+   执行角色已存在时保留；它的内联策略只在缺少本次部署所需的资源权限时才更新，
+   也可以用 `--refresh-role-policies` 强制重新应用。
+   内联策略只允许写 AgentCore 的 CloudWatch 日志、读写令牌表和使用令牌加密密钥。调用 IAM Identity Center 本身不需要 AWS 权限。
+2. 创建令牌表 `aws-insights-mcp-sso-tokens-<env>`（按需计费，主键 `user_id`，`expires_at` 为 TTL，过期的用户记录自动清除）。
+3. 上传 ZIP 到 `s3://agentcore-code-<账号>-cn-northwest-1/aws-insights-mcp/`。
+4. 创建 Runtime `aws_insights_mcp`（不存在时），或更新它（已存在时），然后等待状态变为 `READY`。
+5. 加了 `--gateway-target` 时，在网关上创建 target `mcp-aws-insights`：类型为 AgentCore Runtime，
    出站认证为 OBO（`TOKEN_EXCHANGE`），使用设置 `AGENTCORE_OBO_PROVIDER` 指定的凭据提供方，
    scope 为 `api://<本服务的应用 ID>/access_as_user`。
 

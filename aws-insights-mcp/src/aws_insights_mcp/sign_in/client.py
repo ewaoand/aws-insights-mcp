@@ -11,7 +11,12 @@ from typing import Any, Optional
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 
-from .errors import SSOAuthRequired, SSOInvalidAccount, SSOServiceUnavailable
+from .errors import (
+    SSOAuthRequired,
+    SSOClientRejected,
+    SSOInvalidAccount,
+    SSOServiceUnavailable,
+)
 from .store import Account, OIDCClient, PendingLogin, RoleCredentials, SSOToken
 
 DEVICE_CODE_GRANT = 'urn:ietf:params:oauth:grant-type:device_code'
@@ -146,8 +151,10 @@ class SSOClient:
                 raise AuthorizationPending(str(e)) from e
             if code == 'ExpiredTokenException':
                 raise AuthorizationExpired(str(e)) from e
-            if code in ('InvalidGrantException', 'UnauthorizedException', 'UnauthorizedClientException',
-                        'InvalidClientException', 'InvalidClientMetadataException'):
+            if code in ('UnauthorizedClientException', 'InvalidClientException', 'InvalidClientMetadataException'):
+                # The registered client itself is not accepted any more.
+                raise SSOClientRejected(f'IAM Identity Center rejected the client ({code}).') from e
+            if code in ('InvalidGrantException', 'UnauthorizedException'):
                 raise SSOAuthRequired(f'IAM Identity Center rejected the request ({code}).') from e
             if code in ('ForbiddenException', 'ResourceNotFoundException'):
                 raise SSOInvalidAccount(f'IAM Identity Center refused the request ({code}).') from e

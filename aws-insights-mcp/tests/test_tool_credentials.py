@@ -18,6 +18,11 @@ from tests.helpers import bearer, call_tool, make_server, make_service  # noqa: 
 # One or two tools from each sub-server.
 TOOLS = [
     ('cost-explorer', {'operation': 'getCostAndUsage', 'start_date': '2026-12-01', 'end_date': '2026-12-08'}),
+    ('aws-pricing', {'operation': 'get_service_codes'}),
+    ('free-tier-usage', {}),
+    ('rec-details', {'recommendation_id': 'a1b2c3d4-0000-1111-2222-333344445555'}),
+    ('budgets', {}),
+    ('storage-lens', {'query': 'SELECT 1', 'manifest_location': 's3://example-bucket/manifest.json', 'output_location': 's3://example-bucket/output'}),
     ('execute_log_insights_query', {
         'log_group_names': ['/aws/test'], 'query_string': 'fields @timestamp | limit 1',
         'start_time': '2026-12-30T00:00:00Z', 'end_time': '2026-12-30T01:00:00Z',
@@ -95,7 +100,9 @@ async def test_every_tool_runs_with_the_read_only_credentials_of_the_account_giv
             assert session.get('aws_secret_access_key') == 'secret', (tool, session)
             assert session.get('aws_session_token') == 'session', (tool, session)
             assert session.get('profile_name') is None, (tool, session)
-            assert session.get('region_name') == 'cn-north-1', (tool, session)
+            # The Pricing API exists only in specific regions; the tool picks one itself.
+            expected_region = 'cn-northwest-1' if tool == 'aws-pricing' else 'cn-north-1'
+            assert session.get('region_name') == expected_region, (tool, session)
 
 
 @pytest.mark.asyncio
