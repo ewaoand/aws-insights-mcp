@@ -2,106 +2,163 @@
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
-一个只读的 [Model Context Protocol](https://modelcontextprotocol.io) 服务，让 AI 助手能够查询 AWS 的成本、监控、审计和安全状况：计费与成本管理、CloudWatch（指标、日志、告警）、CloudTrail Lake、安全检查，以及任意 AWS 服务的只读接口。
+一个只读的 [Model Context Protocol](https://modelcontextprotocol.io)（MCP）服务。把它接入 AI 助手后，可以让助手替你查询 AWS 的费用、监控、审计和安全信息，整个过程不会修改任何 AWS 资源。
 
-它为多用户环境设计：每个用户通过 AWS IAM Identity Center 登录，工具以该用户本人在指定账号下的权限运行，用户之间互不可见。
+能查询的内容：
 
-## 功能特性
+- **成本与计费**：历史费用和用量、服务价格、免费额度、预算、成本优化建议
+- **CloudWatch**：日志查询与分析、指标数据与统计、告警历史与告警建议
+- **CloudTrail**：在 CloudTrail Lake 上执行 SQL 查询
+- **安全检查**：安全服务是否启用、安全发现项、存储加密、网络传输加密
+- **其他 AWS 服务**：通过一个通用工具，执行任意只读的 AWS 接口查询，例如列出 EC2 实例或 IAM 角色
 
-- **多用户隔离**：每个请求都对应一个已登录的用户，工具使用该用户自己的权限，不共用任何凭证。
-- **只读**：默认只使用 IAM Identity Center 中的 `ReadOnly` 角色；通用接口工具只允许执行 AWS 归类为只读的操作。
-- **按次指定账号**：每次调用都带 `account_id`，可以在同一段对话里查询不同的 AWS 账号。
-- **一次登录，长期使用**：登录状态保存在服务端并自动续期，用户不必每次重新登录。
-- **登录信息安全保存**：令牌在写入数据库前用 AWS KMS 加密。
-- **开箱即用的分析工具**：除了直接查询 AWS 接口，还提供跨服务汇总、统计分析和建议类工具，一次调用完成多步操作。
-- **可部署到 AWS Bedrock AgentCore**：附带健康检查端点、打包脚本和部署脚本。
+## 它是怎么工作的
 
-## 架构
+这个服务可以同时为多个用户服务，每个用户只能看到和操作自己有权限的内容。
 
 ```text
-┌──────────────┐    MCP (HTTP)    ┌─────────────────────────────────────────────┐
-│  MCP 客户端   │ ───────────────> │             AWS Insights MCP               │
-│ (AI 助手等)   │                  │                                             │
-└──────────────┘                  │  ┌───────────────────────────────────────┐  │
-        │                         │  │ 凭证中间件                            │  │
-        │ 登录（浏览器确认一次）    │  │  识别用户 · 读取 account_id / role_name │  │
-        ▼                         │  │  换取该账号的临时密钥                  │  │
-┌──────────────┐    设备码登录     │  └───────────────────────────────────────┘  │
-│ IAM Identity │ <──────────────> │                                             │
-│   Center     │                  │  ┌──────────────┐  ┌────────────┐  ┌──────┐ │
-└──────────────┘                  │  │ 成本与计费    │  │ CloudWatch │  │ 安全 │ │
-                                  │  │ CloudTrail   │  │            │  │ 检查 │ │
-                                  │  └──────────────┘  └────────────┘  └──────┘ │
-                                  │  ┌───────────────────────────────────────┐  │
-                                  │  │ 通用只读接口工具 (aws_sso_exec_command) │  │
-                                  │  └───────────────────────────────────────┘  │
-                                  └───────────────────┬─────────────────────────┘
-                                                      │ 临时密钥
-                                   ┌──────────────────┴──────────────────┐
-                                   │        AWS 账号（用户指定的账号）     │
-                                   └─────────────────────────────────────┘
-
-登录状态按用户保存在 DynamoDB（加密）中；服务运行时读取和更新它。
+① 用户登录一次            用户在本服务的对话里确认一次登录（浏览器里打开链接并确认）
+                              │
+② 调用工具并指定账号       AI 助手调用工具时带上要查询的 AWS 账号 ID
+                              │
+③ 用用户自己的权限查询     本服务用该用户在这个账号下的只读权限去查询 AWS，把结果返回
 ```
 
-### 组成部分
+两个关键点：
 
-下表中的路径都在 `aws-insights-mcp/` 目录下。
+- **用户用自己的权限查询。** 服务不会使用某个公共的高权限账号。用户在某个 AWS 账号下没有相应权限，就查不到那个账号的数据。
+- **默认只读。** 服务默认只使用 IAM Identity Center 中名为 `ReadOnly` 的角色。通用工具只允许执行 AWS 归类为只读的操作。
 
-| 部分 | 位置 | 作用 |
+本文后面会用到两个容易混淆的概念，先说明一下：
+
+| 名称 | 是什么 | 谁签发 |
 |---|---|---|
-| 服务入口 | `src/aws_insights_mcp/server.py` | 创建 MCP 服务、加入各组工具、提供 `/ping` 健康检查 |
-| 凭证 | `src/aws_insights_mcp/credentials_context.py`、`credentials_middleware.py` | 从请求中识别用户，按 `account_id` 和 `role_name` 取得临时密钥，交给被调用的工具 |
-| 调用参数 | `src/aws_insights_mcp/parameters.py` | 给每个需要凭证的工具加上 `account_id` 和 `role_name` 两个参数 |
-| 登录 | `src/aws_insights_mcp/sign_in/` | IAM Identity Center 设备码登录、令牌续期与加密、按用户保存登录状态 |
-| 通用只读接口工具 | `src/aws_insights_mcp/api.py` | 按服务名和操作名执行任意只读的 AWS 接口 |
-| 工具定义 | `src/aws_insights_mcp/tools/` | 全部工具，按类别一个文件 |
-| 各类工具的实现 | `src/aws_insights_mcp/billing/`、`cloudwatch/`、`cloudtrail/`、`security/` | 各类工具调用的 AWS 接口封装、数据处理和分析代码 |
-| 部署文件 | `aws-insights-mcp/Deploy/` | AgentCore Runtime 的入口文件、打包脚本、部署脚本 |
+| 用户令牌 | 证明“是谁在调用本服务”，放在请求的 `Authorization` 头里 | 你的身份提供方（例如 Entra ID） |
+| IAM Identity Center 登录凭证 | 证明“该用户已登录 IAM Identity Center”，服务用它换取 AWS 的临时密钥 | AWS IAM Identity Center |
 
-### 登录流程
+用户令牌只用于识别用户。登录凭证由服务保存，不会返回给调用方。
 
-工具本身不等待用户完成登录。登录分为“发起”和“完成”两步，由用户之后的第一次调用完成：
+## 三种运行方式
 
-```text
-1. 调用 aws_sso_login      服务向 IAM Identity Center 发起设备码登录，返回一个确认链接
-2. 用户打开链接并确认       浏览器中完成，服务端不参与
-3. 用户之后的任意一次调用   服务用设备码向 IAM Identity Center 换取令牌并保存，登录生效
+同一个启动脚本 `run.py`，通过环境变量 `MCP_TRANSPORT` 选择运行方式。
+
+| 运行方式 | 适合什么情况 | 怎么启动 | 服务怎么知道用户是谁 | 登录凭证保存在哪里 |
+|---|---|---|---|---|
+| 本地运行（`stdio`） | 个人在自己的电脑上使用，配合 Claude Desktop、Claude Code 等 MCP 客户端 | 由 MCP 客户端启动 | 视为本地用户，不需要用户令牌 | 本地文件 |
+| HTTP 服务（`streamable-http`，默认） | 服务独立运行，通过网络访问 | 命令行直接启动 | 需要请求带用户令牌 | DynamoDB |
+| AWS Bedrock AgentCore Runtime | 在 AWS 上部署，供多人使用 | 用 `Deploy/` 目录里的脚本部署 | 由 AgentCore Gateway 把用户令牌传给服务 | DynamoDB（加密） |
+
+如果既没有配置用户令牌的验证方式，也没有启用 IAM Identity Center 登录，服务仍然可以运行，但工具会使用请求头里带的 AWS 密钥，这种方式只适合在可信网络里临时使用。
+
+## 快速开始（本地运行）
+
+### 前提
+
+- Python 3.12
+- IAM Identity Center 的起始地址和所在区域。启用登录时需要，用于用户登录
+- 如果不启用登录，需要一组可以访问 AWS 的密钥
+
+### 安装
+
+在 `aws-insights-mcp` 目录下执行：
+
+```bash
+cd aws-insights-mcp
+python3.12 -m venv .venv
+.venv/bin/pip install -r requirements.txt
 ```
 
-保存下来的访问令牌过期前，服务会自动续期。登录状态在用户最后一次使用 30 天后清除（可配置）。
+### 配置 MCP 客户端
 
-### 凭证如何交给工具
+以 stdio 方式运行时，服务由 MCP 客户端启动，不需要手动启动。把下面这段加入 MCP 客户端的配置，并把路径、起始地址和区域换成你自己的：
 
-```text
-工具调用 { account_id: "111122223333", role_name?: "ReadOnly" }
-  1. 从请求的登录令牌中识别用户
-  2. 确认该用户在这个账号下拥有被允许的角色
-  3. 向 IAM Identity Center 换取该角色的临时密钥（约 1 小时有效，服务内会短暂缓存）
-  4. 把临时密钥交给工具；工具用它调用 AWS 接口
+```json
+{
+  "mcpServers": {
+    "aws-insights": {
+      "command": "/path/to/aws-insights-mcp/.venv/bin/python",
+      "args": ["/path/to/aws-insights-mcp/run.py"],
+      "env": {
+        "MCP_TRANSPORT": "stdio",
+        "AWS_SSO_START_URL": "https://<IAM Identity Center 起始地址>",
+        "AWS_SSO_REGION": "<区域>",
+        "SSO_TOKEN_STORE": "file"
+      }
+    }
+  }
+}
 ```
+
+配置项的含义见后面的[配置](#配置)一节。
+
+### 第一次使用
+
+配置完成后重启 MCP 客户端，然后按下面的顺序操作：
+
+1. **登录。** 让 AI 助手调用 `aws_sso_login`。它会返回一个链接和一个验证码。
+2. **确认登录。** 在浏览器里打开这个链接，确认授权。
+3. **查看可用账号。** 让 AI 助手调用 `aws_sso_ls_accounts`，它会列出你可以在其中使用 `ReadOnly` 角色的账号。
+4. **开始查询。** 告诉 AI 助手要查询哪个账号，例如“查询账号 A 这个月的费用”。AI 助手调用工具时会带上账号 ID。
+
+登录只需要做一次。之后登录状态会自动续期，直到连续 30 天没有使用（可以配置）。
+
+## 以 HTTP 服务运行
+
+不设置 `MCP_TRANSPORT` 时，服务以 HTTP 方式启动：
+
+```bash
+cd aws-insights-mcp
+.venv/bin/python run.py
+```
+
+服务默认监听 `0.0.0.0:8000`：
+
+| 地址 | 用途 |
+|---|---|
+| `http://localhost:8000/mcp` | MCP 接口 |
+| `http://localhost:8000/ping` | 健康检查，不需要令牌 |
+
+### 服务需要知道用户是谁
+
+以 HTTP 方式运行并启用了登录时，每个请求都必须带上用户令牌，服务才能知道是哪个用户在调用。用户令牌必须经过验证，有两种方式：
+
+| 方式 | 配置 | 适用情况 |
+|---|---|---|
+| 由前置的可信平台验证，服务直接信任传来的令牌 | `MCP_TRUST_RUNTIME_JWT=true` | 服务部署在 AgentCore Runtime 上，前面有 AgentCore Gateway 验证令牌 |
+| 由本服务验证 | 设置 `MCP_JWT_JWKS_URL`（签名密钥的地址）和 `MCP_JWT_AUDIENCE`（令牌的受众） | 服务自己对接身份提供方 |
+
+两种方式都没有配置时，登录类工具会拒绝执行。
+
+第二种方式会信任所有传进来的令牌，所以不要把服务直接暴露在不可信的网络里。
 
 ## 工具
 
-启用登录后，服务一共提供 29 个工具。
+启用 IAM Identity Center 登录后，服务一共提供 29 个工具。不启用登录时，提供下表中除“登录与账号”“通用只读接口”之外的 23 个工具。
+
+每次调用工具时，除了“登录与账号”这一组，都需要带上两个参数：
+
+| 参数 | 是否必填 | 说明 |
+|---|---|---|
+| `account_id` | 必填 | 要查询的 AWS 账号的 12 位 ID |
+| `role_name` | 可选 | 在该账号下使用的角色。不填时使用默认的 `ReadOnly` 角色 |
 
 ### 登录与账号（4 个）
 
 | 工具 | 作用 |
 |---|---|
 | `aws_sso_login` | 发起登录，返回确认链接和验证码 |
-| `aws_sso_status` | 查看是否已登录、令牌到期时间 |
+| `aws_sso_status` | 查看是否已登录、登录凭证的到期时间 |
 | `aws_sso_ls_accounts` | 列出可以使用的账号，以及在每个账号下可以使用的角色 |
-| `aws_sso_logout` | 删除服务端保存的登录状态 |
+| `aws_sso_logout` | 删除服务端保存的登录凭证 |
 
 ### 通用只读接口（2 个）
 
 | 工具 | 作用 |
 |---|---|
-| `aws_sso_exec_command` | 在指定账号里执行一个只读的 AWS 接口操作，覆盖 boto3 支持的所有服务 |
+| `aws_sso_exec_command` | 在指定账号里执行一个只读的 AWS 接口操作 |
 | `aws_readonly_api_operations` | 查看某个服务允许执行哪些操作、某个操作需要哪些参数 |
 
-专用工具没有覆盖的查询，可以用 `aws_sso_exec_command`。它不接收命令行文本，而是分别给出服务名、操作名和 JSON 参数：
+其他工具没有覆盖的查询，可以用 `aws_sso_exec_command`。它不接收命令行文本，而是分别给出服务名、操作名和 JSON 参数：
 
 ```json
 {
@@ -134,7 +191,7 @@ python scripts/build_readonly_operations.py
 | `rec-details` | 汇总多个服务的成本优化建议 |
 | `session-sql` | 用 SQL 查询 `cost-explorer` 保存的结果 |
 | `budgets` | 预算的执行情况 |
-| `storage-lens` | 通过 Athena 查询 S3 Storage Lens 指标（会在 Athena 中创建它要查询的数据库和表） |
+| `storage-lens` | 通过 Athena 查询 S3 Storage Lens 指标。它会在 Athena 中创建查询用的数据库和表 |
 
 ### CloudWatch 日志（5 个）
 
@@ -172,138 +229,73 @@ python scripts/build_readonly_operations.py
 | `CheckNetworkSecurity` | 检查网络资源是否使用加密传输 |
 | `ListServicesInRegion` | 列出某个区域正在使用的 AWS 服务 |
 
-## 快速开始
-
-### 环境要求
-
-- Python 3.12
-- 未启用登录时：一组可以访问 AWS 的凭证
-- 启用登录时：IAM Identity Center 的起始地址和区域，以及保存登录状态的 DynamoDB 表和 KMS 密钥（本地运行可以用本地文件代替）
-
-### 安装
-
-```bash
-cd aws-insights-mcp
-python3.12 -m venv .venv
-.venv/bin/pip install -r requirements.txt
-```
-
-### 接入 MCP 客户端（stdio）
-
-在 MCP 客户端的配置里加入：
-
-```json
-{
-  "mcpServers": {
-    "aws-insights": {
-      "command": "/path/to/aws-insights-mcp/.venv/bin/python",
-      "args": ["/path/to/aws-insights-mcp/run.py"],
-      "env": { "MCP_TRANSPORT": "stdio" }
-    }
-  }
-}
-```
-
-### 以 HTTP 方式运行
-
-```bash
-.venv/bin/python run.py
-```
-
-服务默认监听 `0.0.0.0:8000`，MCP 地址为 `http://localhost:8000/mcp`（无状态的 streamable HTTP），健康检查地址为 `http://localhost:8000/ping`。
-
-### 本地启用登录
-
-在本地运行时，登录状态可以保存在本地文件中：
-
-```bash
-MCP_TRANSPORT=stdio \
-AWS_SSO_START_URL=https://<你的 IAM Identity Center 起始地址> \
-AWS_SSO_REGION=<区域> \
-SSO_TOKEN_STORE=file \
-.venv/bin/python run.py
-```
-
-启动后，在客户端里调用 `aws_sso_login`，打开返回的链接并确认，然后再次调用任意工具即可。
-
 ## 配置
+
+所有配置都通过环境变量设置。
 
 ### 登录
 
 | 变量 | 说明 |
 |---|---|
 | `AWS_SSO_START_URL` | IAM Identity Center 的起始地址。与 `AWS_SSO_REGION` 都设置后启用登录 |
-| `AWS_SSO_REGION` | IAM Identity Center 实例所在的区域 |
+| `AWS_SSO_REGION` | IAM Identity Center 所在的区域 |
 | `SSO_ALLOWED_ROLES` | 允许使用的角色，多个用逗号分隔。不设置时只允许 `ReadOnly`；设为 `*` 时允许用户拥有的所有角色 |
-| `SSO_TOKEN_IDLE_HOURS` | 登录状态在最后一次使用后保留多少小时，默认 720（30 天） |
+| `SSO_TOKEN_IDLE_HOURS` | 登录凭证在最后一次使用后保留多少小时，默认 720（30 天） |
 
-### 登录状态的保存位置
+### 登录凭证的保存位置
 
 | 变量 | 说明 |
 |---|---|
-| `SSO_TOKEN_STORE` | `dynamodb` 或 `file`。以 HTTP 方式运行并启用登录时必须指定 |
-| `SSO_TOKEN_STORE_TABLE` | DynamoDB 表名（主键 `user_id`） |
+| `SSO_TOKEN_STORE` | 保存方式：`file`（本地文件）或 `dynamodb`。以 HTTP 方式运行并启用登录时必须指定为 `dynamodb` |
+| `SSO_TOKEN_STORE_FILE` | 使用本地文件时的路径，默认 `~/.aws/mcp/aws-insights-sso-cache.json` |
+| `SSO_TOKEN_STORE_TABLE` | 使用 DynamoDB 时的表名。表的主键是 `user_id` |
 | `SSO_TOKEN_STORE_REGION` | 表所在的区域，默认取 `AWS_DEFAULT_REGION` 或 `AWS_REGION` |
-| `SSO_TOKEN_KMS_KEY_ID` | 加密登录状态的 KMS 密钥，使用 DynamoDB 时必须指定 |
-| `SSO_TOKEN_STORE_FILE` | 使用本地文件时的文件路径，默认 `~/.aws/mcp/aws-insights-sso-cache.json` |
+| `SSO_TOKEN_KMS_KEY_ID` | 加密登录凭证的 KMS 密钥。使用 DynamoDB 时必须指定 |
+
+本地文件只靠文件权限保护，只有当前系统用户可以读取；DynamoDB 中的登录凭证经过 KMS 加密。
 
 ### 服务
 
 | 变量 | 说明 |
 |---|---|
-| `MCP_TRANSPORT` | `streamable-http`（默认）或 `stdio` |
-| `MCP_HOST` / `MCP_PORT` | HTTP 监听地址，默认 `0.0.0.0:8000` |
-| `LOG_LEVEL` | 日志级别，默认 `INFO` |
+| `MCP_TRANSPORT` | 运行方式：`streamable-http`（默认）或 `stdio` |
+| `MCP_HOST`、`MCP_PORT` | HTTP 监听的地址和端口，默认 `0.0.0.0:8000` |
+| `MCP_TRUST_RUNTIME_JWT` | 信任前置平台已验证的用户令牌，见“服务需要知道用户是谁”一节 |
+| `MCP_JWT_JWKS_URL`、`MCP_JWT_AUDIENCE` | 见“服务需要知道用户是谁”一节 |
 | `READONLY_API_DENIED` | 额外拒绝的操作，格式为 `服务.操作`，多个用逗号分隔 |
-
-### 工具的两个参数
-
-启用登录后，除了登录类工具，每个工具都接受以下参数：
-
-| 参数 | 必填 | 说明 |
-|---|---|---|
-| `account_id` | 是 | 要操作的 AWS 账号的 12 位 ID |
-| `role_name` | 否 | 在该账号下使用的角色。不传时使用配置顺序里第一个该用户拥有的被允许角色 |
+| `LOG_LEVEL` | 日志级别，默认 `INFO` |
 
 ## 安全说明
 
-- **用户之间隔离**：每次调用都从请求的登录令牌中识别用户；登录状态、临时密钥都按用户区分。
-- **只读**：默认只允许 `ReadOnly` 角色。通用接口工具只能执行只读清单里的操作。专用工具调用各自的只读接口，例外是 `storage-lens` 会在 Athena 中创建数据库和表。
-- **令牌加密**：保存到 DynamoDB 的登录信息（OIDC 客户端密钥、访问令牌、刷新令牌、设备码）在写入前用 KMS 数据密钥加密，数据库里只有密文。
-- **令牌不离开服务端**：工具的返回结果里不包含任何令牌或密钥。
-- **访问有日志**：每次读取、写入和删除登录状态都会记录日志，日志里不记录令牌内容。
+- **用户之间隔离**：登录凭证和 AWS 临时密钥都按用户分开保存，一个用户无法使用另一个用户的凭证。
+- **只读**：默认只允许 `ReadOnly` 角色。通用工具只能执行只读清单里的操作。例外是 `storage-lens`，它会在 Athena 中创建数据库和表。
+- **登录凭证加密**：保存到 DynamoDB 的内容在写入前用 KMS 加密，数据库里只有密文。
+- **凭证不会返回给调用方**：工具的返回结果里不包含任何登录凭证或 AWS 密钥。
+- **有访问日志**：每次读取、写入和删除登录凭证都会记录日志，日志里不记录凭证内容。
 - **启用登录后，请求头里的 AWS 密钥会被忽略**，调用者不能用它绕过角色限制。
-- **没有可信身份的请求会被拒绝**，工具不会使用服务自身的凭证运行。
-
-### 关于用户身份的验证
-
-以 HTTP 方式运行并启用登录时，服务从请求的 `Authorization` 头里读取用户的登录令牌。这个令牌需要已被验证，有两种方式：
-
-| 方式 | 配置 |
-|---|---|
-| 由部署平台验证（例如 AgentCore Runtime 的 JWT 鉴权器） | `MCP_TRUST_RUNTIME_JWT=true` |
-| 由本服务验证 | `MCP_JWT_JWKS_URL`（密钥地址）和 `MCP_JWT_AUDIENCE`（受众） |
-
-两者都没有配置时，登录类工具会拒绝执行。
+- **无法识别用户的请求会被拒绝**，工具不会改用服务自身的凭证运行。
 
 ## 部署到 AWS Bedrock AgentCore Runtime
 
 `Deploy/` 目录提供了打包和部署脚本：
 
 ```bash
+cd aws-insights-mcp
+
 # 构建安装包（linux/arm64）
 bash Deploy/build-agentcore-zip.sh
 
 # 查看部署计划，不调用 AWS
-bash Deploy/deploy-insights.sh --env dev --dry-run
+bash Deploy/deploy-insights.sh --env <环境名> --dry-run
 ```
 
-部署步骤、需要事先准备的配置和脚本的行为见 [部署说明](aws-insights-mcp/Deploy/README.md)。
+部署前需要准备的环境配置、脚本的行为，以及部署后的客户端地址，见[部署说明](aws-insights-mcp/Deploy/README.md)。
 
 ## 开发
 
+在 `aws-insights-mcp` 目录下执行：
+
 ```bash
-cd aws-insights-mcp
 python3.12 -m venv .venv
 .venv/bin/pip install -r requirements.txt pytest pytest-asyncio
 .venv/bin/python -m pytest tests -q
@@ -315,14 +307,14 @@ python3.12 -m venv .venv
 .
 ├── README.md
 ├── LICENSE
-└── aws-insights-mcp/            服务本体，也是部署时打包的目录
+└── aws-insights-mcp/            服务本体
     ├── src/aws_insights_mcp/     服务代码，整个服务只有这一个 Python 包
     │   ├── server.py            服务入口
-    │   ├── credentials_*.py     识别用户、按账号取得临时密钥
-    │   ├── parameters.py        每个工具都带的 account_id 和 role_name 参数
-    │   ├── sign_in/             登录、令牌加密和保存
+    │   ├── credentials_*.py     识别用户、取得 AWS 临时密钥
+    │   ├── parameters.py        工具的 account_id 和 role_name 参数
+    │   ├── sign_in/             IAM Identity Center 登录、登录凭证的加密和保存
     │   ├── api.py               通用只读接口工具
-    │   ├── tools/               工具定义，按类别一个文件
+    │   ├── tools/               各类工具的定义，一类一个文件
     │   ├── billing/             成本与计费工具的实现
     │   ├── cloudwatch/          CloudWatch 工具的实现
     │   ├── cloudtrail/          CloudTrail 工具的实现
@@ -332,7 +324,7 @@ python3.12 -m venv .venv
     ├── scripts/                 生成“允许执行的只读操作”清单的脚本
     ├── tests/                   测试
     ├── requirements.txt
-    └── run.py                   本地启动入口
+    └── run.py                   启动脚本
 ```
 
 ## 许可证
