@@ -1,0 +1,57 @@
+# Files that must not be committed to this repository.
+#
+# The project is the aws-insights-mcp directory; everything else here is local
+# tooling output or personal configuration.
+
+# Python byte-code and packaging output
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# Virtual environments
+.venv/
+venv/
+.conda/
+
+# Test and lint tool caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.pytype/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+
+# Log files
+*.log
+
+# Built deployment packages (Deploy/build-agentcore-zip.sh writes to /tmp, but never commit one)
+*.zip
+
+# Secrets and local environment
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+.aws/
+*.token-cache
+
+# The sign-in state of a local run (SSO_TOKEN_STORE=file)
+*.sso-cache.json
+
+# Local deployment settings (Deploy/env/example.sh is the template and is committed)
+aws-insights-mcp/Deploy/env/*.sh
+!aws-insights-mcp/Deploy/env/example.sh
+
+# Editors and operating systems
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db

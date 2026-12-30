@@ -1,0 +1,24 @@
+# Core MCP framework. 4.x removed import_server, which the sub-servers are loaded with.
+fastmcp>=3.0.1,<4
+
+# AWS SDK. sso and sso-oidc are used for the IAM Identity Center sign-in.
+boto3>=1.42.4
+
+# Shared dependencies
+loguru>=0.7.0
+pydantic>=2.10.6
+sqlglot>=20.0.0
+
+# CloudWatch analyze_metric / analyze_log_group dependencies
+numpy>=2.0.0
+pandas>=2.2.3
+statsmodels>=0.14.0
+
+# CloudWatch metrics PromQL client (promql_client.py imports requests)
+requests>=2.32.0
+
+# Bearer token handling for the IAM Identity Center sign-in (identity.py imports both)
+PyJWT>=2.8.0
+
+# Encryption of the stored IAM Identity Center sign-ins (sso/crypto.py)
+cryptography>=42.0.0
